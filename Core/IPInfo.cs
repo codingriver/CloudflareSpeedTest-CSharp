@@ -22,6 +22,8 @@ public class IPInfo
     public string Colo { get; set; } = "";
     public double LossRate => Sended > 0 ? (double)(Sended - Received) / Sended : 0;
     public double DownloadSpeedMbps { get; set; }
+    /// <summary>未启用/未入选复测时为 null；复测统计独立于延迟丢包率。</summary>
+    public StabilityResult? Stability { get; set; }
 
     /// <summary>
     /// 从成功 RTT 样本计算 Jitter（总体标准差）、最小延迟、最大延迟

@@ -16,6 +16,9 @@ internal static class ProgressReporter
     // 使用 Interlocked 操作保证多次并发调用时无竞态
     private static int _lastPingReportDone = -1;
 
+    internal static int GetTotalStages(Config cfg)
+        => (cfg.DisableSpeedTest ? 4 : 5) + (cfg.EnableStabilityTest ? 1 : 0);
+
     // ── 公开方法 ──────────────────────────────────────────────
 
     /// <summary>阶段 0 — 初始化完成，IP 列表已加载</summary>
@@ -23,7 +26,7 @@ internal static class ProgressReporter
     {
         if (!cfg.ShowProgress) return;
         var pingMode = cfg.HttpingMode ? "httping" : cfg.TcpPingMode ? "tcping" : "icmp";
-        var totalStages = cfg.DisableSpeedTest ? 4 : 5;
+        var totalStages = GetTotalStages(cfg);
         Emit($"{{\"stageIndex\":0,\"totalStages\":{totalStages},\"stageName\":\"init\",\"pingMode\":\"{EscapeJson(pingMode)}\",\"totalIps\":{totalIps},\"ts\":{startTs}}}");
     }
 
@@ -69,13 +72,36 @@ internal static class ProgressReporter
         Emit($"{{\"stageIndex\":2,\"totalStages\":{totalStages},\"stageName\":\"speed_done\",\"total\":{total},\"passed\":{passed},\"filtered\":{filtered},\"bestSpeedMbps\":{F(Math.Round(bestSpeedMbps,2))},\"avgSpeedMbps\":{F(Math.Round(avgSpeedMbps,2))},\"ts\":{ts}}}");
     }
 
+    public static void ReportStability(Config cfg, IPInfo info, int totalStages, long ts)
+    {
+        if (!cfg.ShowProgress) return;
+        var stageIndex = cfg.DisableSpeedTest ? 2 : 3;
+        Emit($"{{\"stageIndex\":{stageIndex},\"totalStages\":{totalStages},\"stageName\":\"stability\",\"ip\":\"{EscapeJson(info.IP.ToString())}\",\"result\":{StabilityJson(info.Stability)},\"ts\":{ts}}}");
+    }
+
+    public static void ReportStabilityDone(Config cfg, IReadOnlyList<IPInfo> candidates, int totalStages, long ts)
+    {
+        if (!cfg.ShowProgress) return;
+        var stageIndex = cfg.DisableSpeedTest ? 2 : 3;
+        var passed = candidates.Count(r => r.Stability?.Status == StabilityStatus.Passed);
+        var rejected = candidates.Count(r => r.Stability?.Status == StabilityStatus.Rejected);
+        var incomplete = candidates.Count(r => r.Stability?.Status == StabilityStatus.Incomplete);
+        Emit($"{{\"stageIndex\":{stageIndex},\"totalStages\":{totalStages},\"stageName\":\"stability_done\",\"total\":{candidates.Count},\"passed\":{passed},\"rejected\":{rejected},\"incomplete\":{incomplete},\"ts\":{ts}}}");
+    }
+
+    private static string StabilityJson(StabilityResult? r)
+    {
+        if (r == null) return "null";
+        return $"{{\"status\":\"{r.Status}\",\"attempts\":{r.Attempts},\"successes\":{r.Successes},\"timeouts\":{r.Timeouts},\"resets\":{r.Resets},\"tlsErrors\":{r.TlsErrors},\"statusErrors\":{r.StatusErrors},\"bodyErrors\":{r.BodyErrors},\"otherErrors\":{r.OtherErrors},\"interrupted\":{r.Interrupted}}}";
+    }
+
     /// <summary>阶段 output — 写文件完成</summary>
     public static void ReportOutput(
         Config cfg, int outputCount, int totalStages,
         bool hostsUpdated, long ts)
     {
         if (!cfg.ShowProgress) return;
-        var stageIndex  = cfg.DisableSpeedTest ? 2 : 3;
+        var stageIndex  = GetTotalStages(cfg) - 2;
         var outputFile  = EscapeJson(cfg.OutputFile ?? "");
         var onlyIpFile  = EscapeJson(cfg.OnlyIpFile ?? "");
         var updated     = hostsUpdated ? "true" : "false";
@@ -110,7 +136,7 @@ internal static class ProgressReporter
             sb.Append($"\"lossRate\":{F(Math.Round(r.LossRate,4))},\"delayMs\":{F(Math.Round(r.DelayMs,1))},");
             sb.Append($"\"jitterMs\":{F(Math.Round(r.JitterMs,1))},\"minDelayMs\":{F(Math.Round(r.MinDelayMs,1))},");
             sb.Append($"\"maxDelayMs\":{F(Math.Round(r.MaxDelayMs,1))},\"speedMbps\":{F(Math.Round(r.DownloadSpeedMbps,2))},");
-            sb.Append($"\"colo\":{(r.Colo == null ? "null" : $"\\\"{EscapeJson(r.Colo)}\\\"")}}}");
+            sb.Append($"\"colo\":\"{EscapeJson(r.Colo ?? "")}\",\"stability\":{StabilityJson(r.Stability)}}}");
         }
         sb.Append("]}");
         Emit(sb.ToString());
@@ -146,7 +172,15 @@ internal static class ProgressReporter
     private static string EscapeJson(string s)
     {
         if (string.IsNullOrEmpty(s)) return s;
-        return s.Replace("\\", "\\\\").Replace("\"", "\\\"").Replace("\n", "\\n").Replace("\r", "\\r").Replace("\t", "\\t");
+        var builder = new System.Text.StringBuilder();
+        foreach (var ch in s)
+        {
+            if (ch == '\\') builder.Append("\\\\");
+            else if (ch == '"') builder.Append("\\\"");
+            else if (ch < 32) builder.Append("\\u").Append(((int)ch).ToString("x4"));
+            else builder.Append(ch);
+        }
+        return builder.ToString();
     }
 }
 }

@@ -138,6 +138,36 @@ chmod +x cfst-macos-x64    # 或 cfst-macos-arm64
 ./cfst -ipn 500 -dd
 ```
 
+### 限量 HTTPS 稳定性复测
+
+```bash
+# 推荐：廉价 TCP 初筛 → 下载测速 → 前 10 个下载达标候选做 HTTPS 复测
+./cfst -tcping -dn 10 -stability -progress
+
+# 严格筛选：本轮出现任何失败就淘汰（5/5 成功）
+./cfst -tcping -dn 10 -stability -stability-pass 5
+
+# 扩大备选池（复测仍有 40 秒总预算，不保证全部测完）
+./cfst -tcping -dn 20 -stability -stability-n 20
+
+# 不测吞吐量：延迟排名前 10 个直接做 HTTPS 复测
+./cfst -tcping -dd -stability
+```
+
+`-stability` 默认关闭。开启后，默认每个候选最多做 **5 次独立 HTTPS GET，至少成功 4 次**；每次读取完整的 1024 字节响应，要求状态码 200。默认并发 8、单次总超时 5 秒、额外复测阶段总预算 40 秒。第 2 次失败即提前淘汰；预算不足的候选记为 `Incomplete`，不计作网络失败，也不进入最终排名。不会自动扩充候选或用失败/未测 IP 补足输出数量。
+
+控制台和 `-progress` 逐 IP 显示超时、重置、TLS、状态码、正文等错误；CSV 在开启复测时追加成功次数及错误统计。最终 CSV、onlyip、hosts 和返回值均只使用达标结果，并保留下载速度排序（`-dd` 时保留延迟排序）。关闭下载时，结果没有吞吐量达标保证。
+
+**HTTPing 与复测互相独立。** `-httping` 用 `-url` 做 HEAD，URL 是 HTTPS 时也会进行 TLS；通过预检的每个 IP 还会执行 `-t` 次独立 HEAD。因此 HTTPS HTTPing 会增加全量初筛耗时，但不会更改后续 GET 的成功条件、次数或 40 秒预算。HEAD 成功不能证明正文完整，不能抵扣复测样本。也可用 HTTP 初筛后做 HTTPS 复测：
+
+```bash
+./cfst -httping -url "http://speed.cloudflare.com/__down?bytes=52428800" -tp 80 -stability
+```
+
+复测使用独立的 `-stability-url`（默认 `https://speed.cloudflare.com/__down?bytes=1024`）及其 URL 端口；不受 `-url`、`-tp`、`-httping-code` 影响。自定义地址必须支持在待测 IP 上访问其 Host/SNI，并返回固定长度的小正文；任意公共网站不一定能绑定 Cloudflare IP。改成 HTTP 复测将不再验证 TLS。
+
+该能力直接连接候选 IP，关闭系统代理、自动重定向并校验证书，不能代替完整 VLESS/Shadowrocket 链路测试。当前逐 IP HTTP(S) 测试支持 .NET 8 CLI；netstandard2.1/Unity 构建会明确报不支持，可用 `DisableSpeedTest=true` 做 ICMP/TCPing。[设计、预算与验证说明](docs/https-stability.md)。
+
 ### 指定 IP 段
 
 ```bash
@@ -213,6 +243,7 @@ chmod +x cfst-macos-x64    # 或 cfst-macos-arm64
 - **三种测速方式**：ICMP Ping（默认）、TCPing（无需 ICMP 权限）、HTTPing（可测地区码）
 - **ICMP 自动降级**：默认模式下自动检测 ICMP 权限，无权限或网络屏蔽时自动切换 TCPing；`-icmp` 可强制保持 ICMP
 - **下载测速**：测延迟后还会测下载速度，结果更直观
+- **稳定性复测**：可选、限候选数和总时间预算的独立 HTTPS GET，过滤反复超时、重置及不完整响应
 - **地区码**：支持 Cloudflare、AWS、Fastly、CDN77、Bunny、Gcore
 - **IP 列表**：缺 `ip.txt` 时自动从 CloudflareIP-Sync 下载
 - **CSV 导出**：含地区码、地区中文名
@@ -253,9 +284,19 @@ dotnet build
 | `-url <url>` | Cloudflare 官方 | 测速下载地址，默认 `https://speed.cloudflare.com/__down?bytes=52428800` |
 | `-tp <port>` | 443 | 测速端口，HTTP 测速用 80 |
 | `-dn <n>` | 10 | 参与下载测速的 IP 数量上限 |
-| `-dt <sec>` | 10 | 下载测速超时(秒) |
+| `-dt <sec>` | 10 | 下载测试总时限，覆盖连接、TLS、响应头和正文；到时已有数据可作为吞吐量样本 |
 | `-sl <mbps>` | 0 | 速度下限(MB/s)，低于则过滤，0=不限制 |
-| `-dd` | false | 禁用下载测速，仅测延迟 |
+| `-dd` | false | 禁用下载测速；与 `-stability` 同用时仍执行稳定性复测 |
+| **稳定性复测** | | |
+| `-stability` | false | 启用独立 HTTP(S) GET 复测，仅输出完整达标候选 |
+| `-stability-url <url>` | Cloudflare 1 KiB HTTPS | 复测 URL，使用 URL 自带端口；状态码必须是 200 |
+| `-stability-n <n>` | 10 | 参与复测的候选上限；下载开启时只从下载达标列表取 |
+| `-stability-count <n>` | 5 | 每个候选的完整复测次数，与 `-t` 无关 |
+| `-stability-pass <n>` | 4 | 至少成功次数，范围 1~复测次数；失败过多时提前淘汰 |
+| `-stability-concurrency <n>` | 8 | 最大同时请求数，同一 IP 同时最多一个请求 |
+| `-stability-bytes <n>` | 1024 | 预期完整正文长度，修改 URL 时须相应修改 |
+| `-stability-timeout <sec>` | 5 | 单次从连接到读完正文的总超时，支持小数 |
+| `-stability-budget <sec>` | 40 | 整个额外复测阶段预算，含排队，支持小数 |
 | **输出** | | |
 | `-o <path>` | result.csv | 输出 CSV 文件路径；仅文件名时与当前目录（或 `-outputdir`）拼接，含路径分隔符时直接使用 |
 | `-p <n>` | 10 | 最终输出的 IP 数量上限（控制台、CSV、onlyip.txt 均受此限制；0 或负数时按 10 处理） |
@@ -273,7 +314,7 @@ dotnet build
 | `-hosts-file <path>` | 系统默认 | 自定义 hosts 文件路径（默认 Windows: `C:\Windows\System32\drivers\etc\hosts`，Linux/macOS: `/etc/hosts`） |
 | `-hosts-dry-run` | false | 仅输出待写入内容，不实际写入 hosts 文件 |
 | **进度输出** | | |
-| `-progress` | false | 启用结构化进度行；每条以 `PROGRESS:{json}` 格式输出到 stdout，供父进程/GUI 解析实时进度。消息类型：`init` `ping` `ping_done` `speed` `speed_done` `output` `done` `error` `schedule_wait` |
+| `-progress` | false | 启用结构化进度行；每条以 `PROGRESS:{json}` 格式输出到 stdout，供父进程/GUI 解析实时进度。消息类型：`init` `ping` `ping_done` `speed` `speed_done` `stability` `stability_done` `output` `done` `error` `schedule_wait` |
 
 ## 自行打包
 

@@ -43,6 +43,18 @@ public class Config
     public string SpeedUrl { get; set; } = "https://speed.cloudflare.com/__down?bytes=52428800";
     public int TimeoutMs { get; set; } = 1000;
     public int DownloadTimeoutSeconds { get; set; } = 10;
+
+    // 有限候选的独立 HTTP(S) GET 复测；与延迟模式、下载 URL/端口分开配置。
+    public bool EnableStabilityTest { get; set; } = false;
+    internal const string DefaultStabilityUrl = "https://speed.cloudflare.com/__down?bytes=1024";
+    public string StabilityUrl { get; set; } = DefaultStabilityUrl;
+    public int StabilityCandidateCount { get; set; } = 10;
+    public int StabilityAttempts { get; set; } = 5;
+    public int StabilityMinSuccess { get; set; } = 4;
+    public int StabilityConcurrency { get; set; } = 8;
+    public int StabilityBytes { get; set; } = 1024;
+    public double StabilityTimeoutSeconds { get; set; } = 5;
+    public double StabilityBudgetSeconds { get; set; } = 40;
     public bool AllIp { get; set; } = false;
     public bool Debug { get; set; } = false;
     public bool Silent { get; set; } = false;  // -silent/-q 静默模式：仅输出 IP，出错或 0 结果时输出空并写 onlyip.txt

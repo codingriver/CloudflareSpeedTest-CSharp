@@ -39,6 +39,7 @@
     <Compile Remove="CloudflareST.Core\**" />
     <Compile Remove="CloudflareST.Cli\**" />
     <Compile Remove="docs\**" />
+    <Compile Remove="Tests\**" />
     <EmbeddedResource Remove="CloudflareST.Core\**" />
     <EmbeddedResource Remove="CloudflareST.Cli\**" />
     <EmbeddedResource Remove="docs\**" />

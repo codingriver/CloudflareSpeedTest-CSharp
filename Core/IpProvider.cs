@@ -68,18 +68,22 @@ public static class IpProvider
         }
 
         var result = new List<IPAddress>();
+        var seen = new HashSet<IPAddress>();
         var random = new Random();
 
         foreach (var range in ranges)
         {
             try
             {
-                var ips = ParseCidr(range.Trim(), config.AllIp, random);
-                result.AddRange(ips);
+                foreach (var ip in ParseCidr(range.Trim(), config.AllIp, random))
+                {
+                    if (seen.Add(ip))
+                        result.Add(ip);
+                }
             }
             catch
             {
-                if (IPAddress.TryParse(range.Trim(), out var ip))
+                if (IPAddress.TryParse(range.Trim(), out var ip) && seen.Add(ip))
                     result.Add(ip);
             }
         }

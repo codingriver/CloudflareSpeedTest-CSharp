@@ -76,23 +76,19 @@ public static class CfstRunner
             return 0;
         }
 
-        var config = ParseArgs(args);
-        NormalizeConfig(config);
-
-        if (!string.IsNullOrEmpty(config.OutputDir))
+        Config config;
+        try
         {
-            Directory.CreateDirectory(config.OutputDir);
-            // OutputFile: 仅文件名时受 -outputdir 影响；已含路径分隔符时直接使用原路径
-            if (config.OutputFile.IndexOfAny(new[] { Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar }) < 0)
-            {
-                config.OutputFile = Path.Combine(config.OutputDir, config.OutputFile);
-            }
-            // OnlyIpFile: 仅文件名时受 -outputdir 影响；已含路径分隔符时直接使用原路径
-            if (config.OnlyIpFile != null &&
-                config.OnlyIpFile.IndexOfAny(new[] { Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar }) < 0)
-            {
-                config.OnlyIpFile = Path.Combine(config.OutputDir, config.OnlyIpFile);
-            }
+            config = ParseArgs(args);
+            ConfigValidator.Validate(config);
+            NormalizeConfig(config);
+        }
+        catch (Exception ex) when (ex is ArgumentException || ex is PlatformNotSupportedException)
+        {
+            var errorConfig = new Config { ShowProgress = args.Contains("-progress", StringComparer.OrdinalIgnoreCase) };
+            ProgressReporter.ReportError(errorConfig, "INVALID_ARGUMENT", ex.Message, DateTimeOffset.UtcNow.ToUnixTimeSeconds());
+            WriteErrorLine(ex.Message);
+            return 1;
         }
 
         SchedulePlan schedulePlan;
@@ -147,21 +143,6 @@ public static class CfstRunner
                 var finalResults = await RunSpeedTestAsync(config, cts.Token, loopStartTs);
                 if (finalResults == null)
                     return 1;
-
-                var limit = config.OutputNum <= 0 ? 10 : config.OutputNum;
-                var outputResults = finalResults.Take(limit).ToList();
-                var totalStages = config.DisableSpeedTest ? 4 : 5;
-                var elapsedMs = (DateTimeOffset.UtcNow.ToUnixTimeSeconds() - loopStartTs) * 1000;
-                ProgressReporter.ReportDone(
-                    config,
-                    totalIps:      0,
-                    pingPassed:    0,
-                    speedPassed:   finalResults.Count,
-                    outputCount:   outputResults.Count,
-                    outputResults: outputResults,
-                    totalStages:   totalStages,
-                    elapsedMs:     elapsedMs,
-                    ts:            DateTimeOffset.UtcNow.ToUnixTimeSeconds());
 
                 if (scheduleMode == ScheduleMode.None)
                     break;
@@ -239,9 +220,11 @@ public static class CfstRunner
         }
         try
         {
+        ConfigValidator.Validate(config);
+        NormalizeConfig(config);
         if (startTs == 0)
             startTs = DateTimeOffset.UtcNow.ToUnixTimeSeconds();
-        var totalStages = config.DisableSpeedTest ? 4 : 5;
+        var totalStages = ProgressReporter.GetTotalStages(config);
         if (!config.Silent) Log("Loading IP list...");
         var ips = await IpProvider.LoadAsync(config, _runCts!.Token);
         if (!config.Silent) Log(String.Format("Loaded {0} IPs", ips.Count));
@@ -269,6 +252,7 @@ public static class CfstRunner
     private static async Task<IReadOnlyList<IPInfo>> RunCoreAsync(
         Config config, IReadOnlyList<System.Net.IPAddress> ips, int totalStages, CancellationToken ct)
     {
+        var elapsed = Stopwatch.StartNew();
         var pingProgress = (config.Silent && !config.ShowProgress) ? null
             : new SyncProgress<(int Completed, int Qualified)>(p =>
             {
@@ -330,36 +314,60 @@ public static class CfstRunner
             var speedTotal = Math.Min(config.SpeedNum, delayResults.Count);
             if (!config.Silent) { CfstRunner.WriteLineLog(String.Format("Testing download speed ({0})...", speedTotal)); Console.Out.Flush(); }
             double bestSpeedSoFar = 0;
+            var speedCompleted = 0;
+            var speedProgressLock = new object();
             var speedProgress = (config.Silent && !config.ShowProgress) ? null
-                : new SyncProgress<int>(c =>
+                : new SyncProgress<IPInfo>(info =>
                 {
-                    if (!config.Silent) { WriteLog(String.Format("\rTested: {0}/{1}    ", c, speedTotal)); Console.Out.Flush(); }
-                    var lr = c > 0 && c <= delayResults.Count ? delayResults[c - 1] : null;
-                    var ls = lr?.DownloadSpeedMbps ?? 0; var li = lr?.IP.ToString() ?? "";
-                    if (ls > bestSpeedSoFar) bestSpeedSoFar = ls;
-                    ProgressReporter.ReportSpeed(config, c, speedTotal, totalStages, bestSpeedSoFar, ls, li, DateTimeOffset.UtcNow.ToUnixTimeSeconds());
+                    lock (speedProgressLock)
+                    {
+                        speedCompleted++;
+                        if (!config.Silent) { WriteLog($"\rTested: {speedCompleted}/{speedTotal}    "); Console.Out.Flush(); }
+                        bestSpeedSoFar = Math.Max(bestSpeedSoFar, info.DownloadSpeedMbps);
+                        ProgressReporter.ReportSpeed(config, speedCompleted, speedTotal, totalStages,
+                            bestSpeedSoFar, info.DownloadSpeedMbps, info.IP.ToString(), DateTimeOffset.UtcNow.ToUnixTimeSeconds());
+                    }
                 });
-            finalResults = await SpeedTester.RunDownloadSpeedAsync(delayResults, config, speedProgress, ct);
-            if (!config.Silent) { await Task.Delay(100); Log(""); }
+            finalResults = await SpeedTester.RunDownloadSpeedAsync(delayResults, config, ct: ct, resultProgress: speedProgress);
+            if (!config.Silent) Log("");
             var sp = finalResults.Count;
             var avgSpd = sp > 0 ? finalResults.Average(r => r.DownloadSpeedMbps) : 0;
             var bestSpd = sp > 0 ? finalResults.Max(r => r.DownloadSpeedMbps) : 0;
             ProgressReporter.ReportSpeedDone(config, speedTotal, sp, totalStages, bestSpd, avgSpd, DateTimeOffset.UtcNow.ToUnixTimeSeconds());
         }
 
+        var speedPassed = config.DisableSpeedTest ? 0 : finalResults.Count;
+        if (config.EnableStabilityTest)
+        {
+            var candidates = finalResults.Take(config.StabilityCandidateCount).ToList();
+            if (!config.Silent)
+                Log($"Testing stability ({candidates.Count} IPs, {config.StabilityAttempts} attempts/IP, budget {config.StabilityBudgetSeconds}s)...");
+            var stabilityProgress = new SyncProgress<IPInfo>(info =>
+            {
+                var result = info.Stability!;
+                if (!config.Silent)
+                    Log($"{info.IP}: {result.Status}, success {result.Successes}/{result.Attempts}, timeout {result.Timeouts}, reset {result.Resets}, TLS {result.TlsErrors}, status {result.StatusErrors}, body {result.BodyErrors}, other {result.OtherErrors}, interrupted {result.Interrupted}");
+                ProgressReporter.ReportStability(config, info, totalStages, DateTimeOffset.UtcNow.ToUnixTimeSeconds());
+            });
+            finalResults = await StabilityTester.RunAsync(candidates, config, stabilityProgress, ct);
+            ProgressReporter.ReportStabilityDone(config, candidates, totalStages, DateTimeOffset.UtcNow.ToUnixTimeSeconds());
+            if (!config.Silent) Log($"Stability passed: {finalResults.Count}/{candidates.Count}");
+        }
+
+        ct.ThrowIfCancellationRequested();
         var limit = config.OutputNum <= 0 ? 10 : config.OutputNum;
         var outputResults = finalResults.Take(limit).ToList();
         if (config.Silent)
         {
             WriteOnlyIp(config, outputResults);
-            await OutputWriter.ExportCsvAsync(outputResults, config.OutputFile, ct);
+            await OutputWriter.ExportCsvAsync(outputResults, config.OutputFile, ct, includeStability: config.EnableStabilityTest);
             if (outputResults.Count > 0) foreach (var r in outputResults) Log(r.IP.ToString());
         }
         else
         {
             Console.Out.Flush();
-            OutputWriter.PrintToConsole(outputResults, config.OutputNum);
-            await OutputWriter.ExportCsvAsync(outputResults, config.OutputFile, ct);
+            OutputWriter.PrintToConsole(outputResults, limit);
+            await OutputWriter.ExportCsvAsync(outputResults, config.OutputFile, ct, includeStability: config.EnableStabilityTest);
             Log(String.Format("Results saved to {0}", config.OutputFile));
             if (config.OnlyIpFile != null)
             {
@@ -376,6 +384,8 @@ public static class CfstRunner
         }
         ProgressReporter.ReportOutput(config, outputResults.Count, totalStages,
             hostsUpdated, DateTimeOffset.UtcNow.ToUnixTimeSeconds());
+        ProgressReporter.ReportDone(config, ips.Count, delayResults.Count, speedPassed, outputResults.Count,
+            outputResults, totalStages, elapsed.ElapsedMilliseconds, DateTimeOffset.UtcNow.ToUnixTimeSeconds());
         return finalResults;
     }
 
@@ -384,8 +394,19 @@ public static class CfstRunner
     public static Config ParseArgs(string[] args)
     {
         string Get(string key, string def) => GetArg(args, key) ?? def;
-        int GetInt(string key, int def) => int.TryParse(GetArg(args, key), out var v) ? v : def;
-        double GetDouble(string key, double def) => double.TryParse(GetArg(args, key), out var v) ? v : def;
+        int GetInt(string key, int def)
+        {
+            if (!args.Contains(key, StringComparer.OrdinalIgnoreCase)) return def;
+            if (int.TryParse(GetArg(args, key), out var value)) return value;
+            throw new ArgumentException($"{key} 需要整数参数。");
+        }
+        double GetDouble(string key, double def)
+        {
+            if (!args.Contains(key, StringComparer.OrdinalIgnoreCase)) return def;
+            if (double.TryParse(GetArg(args, key), System.Globalization.NumberStyles.Float,
+                System.Globalization.CultureInfo.InvariantCulture, out var value)) return value;
+            throw new ArgumentException($"{key} 需要数值参数（小数点使用 .）。");
+        }
         bool GetBool(string key) => args.Contains(key, StringComparer.OrdinalIgnoreCase);
         return new Config
         {
@@ -406,6 +427,17 @@ public static class CfstRunner
             HostEntries = ParseHostEntries(args), HostsFilePath = GetArg(args, "-hosts-file"),
             HostsDryRun = GetBool("-hosts-dry-run"), ShowProgress = GetBool("-progress"),
             CdnProxy = GetArg(args, "-cdnproxy"),
+            EnableStabilityTest = GetBool("-stability"),
+            StabilityUrl = GetBool("-stability-url")
+                ? GetArg(args, "-stability-url") ?? throw new ArgumentException("-stability-url 需要 URL 参数。")
+                : Config.DefaultStabilityUrl,
+            StabilityCandidateCount = GetInt("-stability-n", 10),
+            StabilityAttempts = GetInt("-stability-count", 5),
+            StabilityMinSuccess = GetInt("-stability-pass", 4),
+            StabilityConcurrency = GetInt("-stability-concurrency", 8),
+            StabilityBytes = GetInt("-stability-bytes", 1024),
+            StabilityTimeoutSeconds = GetDouble("-stability-timeout", 5),
+            StabilityBudgetSeconds = GetDouble("-stability-budget", 40),
         };
     }
 
@@ -437,6 +469,14 @@ public static class CfstRunner
     {
         if (config.Silent && string.IsNullOrWhiteSpace(config.OnlyIpFile))
             config.OnlyIpFile = "onlyip.txt";
+        if (!string.IsNullOrEmpty(config.OutputDir))
+        {
+            Directory.CreateDirectory(config.OutputDir);
+            if (config.OutputFile.IndexOfAny(new[] { Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar }) < 0)
+                config.OutputFile = Path.Combine(config.OutputDir, config.OutputFile);
+            if (config.OnlyIpFile != null && config.OnlyIpFile.IndexOfAny(new[] { Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar }) < 0)
+                config.OnlyIpFile = Path.Combine(config.OutputDir, config.OnlyIpFile);
+        }
     }
 
     private static List<string> ParseIpFiles(string[] args)

@@ -6,8 +6,6 @@ using System.Threading.Tasks;
 using System.Diagnostics;
 using System.Net;
 using System.Net.Http;
-using System.Net.Security;
-using System.Net.Sockets;
 
 namespace CloudflareST
 {
@@ -27,13 +25,15 @@ public static class HttpingTester
         IProgress<(int Completed, int Qualified)>? progress = null,
         CancellationToken ct = default)
     {
+        IpHttpClient.EnsureSupported();
+        ct.ThrowIfCancellationRequested();
         // 预分配结果数组，避免 ConcurrentBag 排序开销
         var results = new IPInfo[ips.Count];
         var resultCount = 0;
         var resultLock = new object();
 
         var queue = new System.Collections.Concurrent.ConcurrentQueue<IPAddress>(ips);
-        var semaphore = new SemaphoreSlim(config.PingThreads);
+        using var semaphore = new SemaphoreSlim(config.PingThreads);
         var completed = 0;
 
         var workers = Enumerable.Range(0, config.PingThreads).Select(_ => Task.Run(async () =>
@@ -78,6 +78,7 @@ public static class HttpingTester
         }, ct));
 
         await Task.WhenAll(workers);
+        ct.ThrowIfCancellationRequested();
 
         // 只取有效结果排序，避免对空槽排序
         var validResults = new List<IPInfo>(resultCount);
@@ -92,51 +93,47 @@ public static class HttpingTester
     /// </summary>
     public static async Task<(int received, double totalDelayMs, string? colo, List<double> samples)> HttpingAsync(IPAddress ip, Config config, CancellationToken ct = default)
     {
+        IpHttpClient.EnsureSupported();
+        ct.ThrowIfCancellationRequested();
         var allowedColos = ColoProvider.ParseCfColo(config.CfColo);
-
+        var timeout = TimeSpan.FromSeconds(config.HttpingTimeoutSeconds);
+        if (timeout <= TimeSpan.Zero)
+            throw new ArgumentOutOfRangeException(nameof(config.HttpingTimeoutSeconds));
         try
         {
-            var uri = new Uri(config.SpeedUrl);
-            var host = uri.Host ?? uri.DnsSafeHost;
-            var targetPort = config.Port;
-            if (uri.Port != 80 && uri.Port != 443)
-                targetPort = uri.Port;
+            using var client = IpHttpClient.Create(ip, new Uri(config.SpeedUrl), config.Port, timeout);
+            string? colo;
+            // HEAD only establishes header availability; it is not a GET/body stability sample.
+            using (var preDeadline = CancellationTokenSource.CreateLinkedTokenSource(ct))
+            using (var preReq = CreateHeadRequest(config.SpeedUrl))
+            {
+                preDeadline.CancelAfter(timeout);
+                using var preResp = await client.SendAsync(preReq, HttpCompletionOption.ResponseHeadersRead,
+                    preDeadline.Token).ConfigureAwait(false);
+                if (config.Debug)
+                    CfstRunner.WriteLineLog($"[调试] IP: {ip}, StatusCode: {(int)preResp.StatusCode}, URL: {config.SpeedUrl}");
+                if (!IsValidStatusCode((int)preResp.StatusCode, config))
+                    return (0, 0, null, new List<double>());
+                colo = ColoProvider.GetColoFromHeaders(preResp.Headers);
+                if (!ColoProvider.IsColoAllowed(colo, allowedColos))
+                    return (0, 0, null, new List<double>());
+            }
 
-            var handler = CreateHandler(ip, host, targetPort, uri.Scheme.Equals("https", StringComparison.OrdinalIgnoreCase));
-            using var client = new HttpClient(handler) { Timeout = TimeSpan.FromSeconds(config.HttpingTimeoutSeconds) };
-
-            // 预检
-            using var preReq = new HttpRequestMessage(HttpMethod.Head, config.SpeedUrl);
-            preReq.Headers.TryAddWithoutValidation("User-Agent", UserAgent);
-
-            var preResp = await client.SendAsync(preReq, ct);
-            if (config.Debug)
-                CfstRunner.WriteLineLog($"[调试] IP: {ip}, StatusCode: {(int)preResp.StatusCode}, URL: {config.SpeedUrl}");
-            if (!IsValidStatusCode((int)preResp.StatusCode, config))
-                return (0, 0, null, new List<double>());
-
-            var colo = ColoProvider.GetColoFromHeaders(preResp.Headers);
-            if (!ColoProvider.IsColoAllowed(colo, allowedColos))
-                return (0, 0, null, new List<double>());
-
-            // 循环测延迟
             var received = 0;
             var totalMs = 0.0;
             var samples = new List<double>(config.PingCount);
             for (var i = 0; i < config.PingCount; i++)
             {
                 ct.ThrowIfCancellationRequested();
-                using var req = new HttpRequestMessage(HttpMethod.Head, config.SpeedUrl);
-                req.Headers.TryAddWithoutValidation("User-Agent", UserAgent);
-                if (i == config.PingCount - 1)
-                    req.Headers.Add("Connection", "close");
-
+                using var deadline = CancellationTokenSource.CreateLinkedTokenSource(ct);
+                deadline.CancelAfter(timeout);
+                using var req = CreateHeadRequest(config.SpeedUrl);
                 var sw = Stopwatch.StartNew();
                 try
                 {
-                    var resp = await client.SendAsync(req, ct);
-                    var code = (int)resp.StatusCode;
-                    if (code == 200 || code == 301 || code == 302)
+                    using var resp = await client.SendAsync(req, HttpCompletionOption.ResponseHeadersRead,
+                        deadline.Token).ConfigureAwait(false);
+                    if (IsValidStatusCode((int)resp.StatusCode, config))
                     {
                         received++;
                         var elapsed = sw.Elapsed.TotalMilliseconds;
@@ -144,55 +141,39 @@ public static class HttpingTester
                         samples.Add(elapsed);
                     }
                 }
-                catch { }
+                catch (OperationCanceledException) when (ct.IsCancellationRequested)
+                {
+                    throw;
+                }
+                catch
+                {
+                    ct.ThrowIfCancellationRequested();
+                    // Request timeout or transport failure counts as a lost latency sample.
+                }
             }
-
+            ct.ThrowIfCancellationRequested();
             return (received, totalMs, colo, samples);
         }
-        catch (OperationCanceledException)
+        catch (OperationCanceledException) when (ct.IsCancellationRequested)
         {
             throw;
         }
         catch (Exception ex)
         {
+            ct.ThrowIfCancellationRequested();
             if (config.Debug)
                 CfstRunner.WriteLineLog($"[调试] IP: {ip}, 异常: {ex.Message}");
             return (0, 0, null, new List<double>());
         }
     }
 
-    private static HttpMessageHandler CreateHandler(IPAddress ip, string host, int port, bool useHttps)
+    private static HttpRequestMessage CreateHeadRequest(string url)
     {
-#if UNITY_BUILD
-        // netstandard2.1: SocketsHttpHandler.ConnectCallback is .NET 5+ API
-        // Unity fallback to standard HttpClientHandler
-        return new HttpClientHandler
-        {
-            ServerCertificateCustomValidationCallback = (_, _, _, _) => true,
-        };
-#else
-        return new SocketsHttpHandler
-        {
-            ConnectCallback = async (context, token) =>
-            {
-                var socket = new Socket(ip.AddressFamily, SocketType.Stream, ProtocolType.Tcp);
-                socket.NoDelay = true;
-                socket.SetSocketOption(SocketOptionLevel.Socket, SocketOptionName.Linger, new LingerOption(true, 0));
-                await socket.ConnectAsync(new IPEndPoint(ip, port), token);
-                var stream = new NetworkStream(socket, ownsSocket: true);
-
-                if (useHttps)
-                {
-                    var ssl = new SslStream(stream, false, (_, _, _, _) => true);
-                    await ssl.AuthenticateAsClientAsync(new SslClientAuthenticationOptions { TargetHost = host }, token);
-                    return ssl;
-                }
-                return stream;
-            },
-            ConnectTimeout = TimeSpan.FromSeconds(2),
-            PooledConnectionLifetime = TimeSpan.Zero
-        };
-#endif
+        var request = new HttpRequestMessage(HttpMethod.Head, url);
+        request.Headers.TryAddWithoutValidation("User-Agent", UserAgent);
+        // Independent connections include connect/TLS overhead in every latency sample.
+        request.Headers.ConnectionClose = true;
+        return request;
     }
 
     private static bool IsValidStatusCode(int code, Config config)
