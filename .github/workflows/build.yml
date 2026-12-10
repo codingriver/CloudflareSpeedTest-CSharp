@@ -237,10 +237,11 @@ jobs:
           create_package() {
             src="$1"
             target="$2"
+            bin_name="${3:-cfst}"
             pkg="cfst-${target}"
             mkdir -p "release/pkg/${pkg}"
-            cp "release/${src}" "release/pkg/${pkg}/cfst"
-            chmod +x "release/pkg/${pkg}/cfst"
+            cp "release/${src}" "release/pkg/${pkg}/${bin_name}"
+            chmod +x "release/pkg/${pkg}/${bin_name}"
             printf '%s\n' "$VERSION" > "release/pkg/${pkg}/VERSION"
             test "$(cat "release/pkg/${pkg}/VERSION")" = "$VERSION"
             (cd release/pkg && tar -czf "../${pkg}.tar.gz" "${pkg}")
@@ -252,6 +253,8 @@ jobs:
           create_package "cfst-linux-musl-arm64" "linux-arm64-musl"
           create_package "cfst-macos-x64" "macos-x64"
           create_package "cfst-macos-arm64" "macos-arm64"
+          # Windows 包：用非 UPX 版（杀软友好），包内保留 .exe 扩展名
+          create_package "cfst-windows-x64.exe" "windows-x64" "cfst.exe"
 
           (cd release && sha256sum cfst-*.tar.gz > SHA256SUMS.txt)
 
@@ -307,6 +310,7 @@ jobs:
             release/cfst-linux-arm64-musl.tar.gz
             release/cfst-macos-x64.tar.gz
             release/cfst-macos-arm64.tar.gz
+            release/cfst-windows-x64.tar.gz
             release/SHA256SUMS.txt
             release/latest.json
           generate_release_notes: true

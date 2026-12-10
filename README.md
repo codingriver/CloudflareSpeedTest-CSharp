@@ -38,9 +38,37 @@ curl -fsSL https://raw.githubusercontent.com/codingriver/CloudflareSpeedTest-CSh
 
 安装器不会自动修改 `PATH`，也不会覆盖已有的 `ip.txt`、`ipv6.txt`、`result.csv`、`onlyip.txt` 等运行数据。当前版本通过固定启动器 `cfst` 启动，旧版本保留在安装目录的 `releases/` 下。
 
-### Windows
+### Windows 一键安装（推荐）
 
-在 [Release 页面](https://github.com/codingriver/CloudflareSpeedTest-CSharp/releases) 下载 `cfst-windows-x64.exe`，双击或命令行运行：
+安装脚本会自动从 GitHub Releases 下载 `windows-x64` 软件包，校验文件大小与 SHA-256，安装到独立版本目录并生成固定启动器 `cfst.cmd`。重复执行同一条命令即可检查更新。
+
+```powershell
+irm https://raw.githubusercontent.com/codingriver/CloudflareSpeedTest-CSharp/master/install.ps1 | iex
+```
+
+> `irm` 是 `Invoke-RestMethod` 的别名。若系统禁止脚本直跑，可先下载再执行：
+> `curl.exe -L -o install.ps1 https://raw.githubusercontent.com/codingriver/CloudflareSpeedTest-CSharp/master/install.ps1`
+> 然后 `powershell -ExecutionPolicy Bypass -File .\install.ps1`
+
+默认安装到 `%LOCALAPPDATA%\Programs\cfst`，运行：
+
+```powershell
+& "$env:LOCALAPPDATA\Programs\cfst\cfst.cmd"
+```
+
+指定安装目录与常用参数：
+
+```powershell
+.\install.ps1 D:\apps\cfst                    # 安装到指定目录
+.\install.ps1 -Force D:\apps\cfst             # 强制重装或允许降级
+.\install.ps1 -Target windows-x64 D:\apps\cfst # 覆盖平台识别
+```
+
+也可设置环境变量 `CFST_HOME`（安装目录）、`CFST_MANIFEST_URL`（清单地址）覆盖默认值。国内网络下载失败时，安装器会自动逐个尝试内置 GitHub 镜像。
+
+安装器不会修改 `PATH`，也不会覆盖已有配置与运行数据。当前版本通过固定启动器 `cfst.cmd` 启动，旧版本保留在安装目录的 `releases\` 下。
+
+**手动下载**：也可以在 [Release 页面](https://github.com/codingriver/CloudflareSpeedTest-CSharp/releases) 直接下载 `cfst-windows-x64.exe`（非 UPX，杀软友好）或 `cfst-windows-x64-upx.exe`（体积更小）运行，无需安装：
 
 ```powershell
 .\cfst-windows-x64.exe
